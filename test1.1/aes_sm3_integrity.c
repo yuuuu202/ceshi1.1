@@ -1522,7 +1522,7 @@ void aes_sm3_integrity_256bit_hyper(const uint8_t* input, uint8_t* output) {
 // 批处理+流水线优化版本（一次处理多个4KB块）
 // ============================================================================
 
-// 批处理XOR折叠压缩函数（一次处理多个4KB块）- 内存访问优化版本
+// 批处理XOR折叠压缩函数（一次处理多个4KB块）- 增强雪崩效应版本
 static void batch_xor_folding_compress(const uint8_t** inputs, uint8_t** outputs, int batch_size) {
 #if defined(__ARM_FEATURE_CRYPTO) && defined(__aarch64__)
     // NEON批处理优化：并行处理多个4KB块
@@ -1574,31 +1574,44 @@ static void batch_xor_folding_compress(const uint8_t** inputs, uint8_t** outputs
             uint8x16_t b14 = vld1q_u8(block + 224);
             uint8x16_t b15 = vld1q_u8(block + 240);
             
-            // 优化的分层XOR折叠：减少数据依赖，提高指令级并行
-            // 第一层：相邻块XOR，减少数据依赖链长度
-            uint8x16_t x01 = veorq_u8(b0, b1);
-            uint8x16_t x23 = veorq_u8(b2, b3);
-            uint8x16_t x45 = veorq_u8(b4, b5);
-            uint8x16_t x67 = veorq_u8(b6, b7);
-            uint8x16_t x89 = veorq_u8(b8, b9);
-            uint8x16_t x1011 = veorq_u8(b10, b11);
-            uint8x16_t x1213 = veorq_u8(b12, b13);
-            uint8x16_t x1415 = veorq_u8(b14, b15);
+            // 增强雪崩效应的分层XOR折叠（与单块处理保持一致）
+            // 第一层：基础XOR + 位移混合
+            uint8x16_t x01 = veorq_u8(b0, vextq_u8(b1, b1, 1));  // b1循环左移1
+            uint8x16_t x23 = veorq_u8(b2, vextq_u8(b3, b3, 2));  // b3循环左移2
+            uint8x16_t x45 = veorq_u8(b4, vextq_u8(b5, b5, 3));  // b5循环左移3
+            uint8x16_t x67 = veorq_u8(b6, vextq_u8(b7, b7, 4));  // b7循环左移4
+            uint8x16_t x89 = veorq_u8(b8, vextq_u8(b9, b9, 5));  // b9循环左移5
+            uint8x16_t x1011 = veorq_u8(b10, vextq_u8(b11, b11, 6));  // b11循环左移6
+            uint8x16_t x1213 = veorq_u8(b12, vextq_u8(b13, b13, 7));  // b13循环左移7
+            uint8x16_t x1415 = veorq_u8(b14, vextq_u8(b15, b15, 8));  // b15循环左移8
             
-            // 第二层：跨缓存行XOR，提高缓存利用率
-            uint8x16_t x0123 = veorq_u8(x01, x23);
-            uint8x16_t x4567 = veorq_u8(x45, x67);
-            uint8x16_t x891011 = veorq_u8(x89, x1011);
-            uint8x16_t x12131415 = veorq_u8(x1213, x1415);
+            // 第二层：交叉混合 + 字节序变换
+            uint8x16_t x0123 = veorq_u8(x01, vrev32q_u8(x23));  // x23字节序反转
+            uint8x16_t x4567 = veorq_u8(x45, vrev64q_u8(x67));  // x67 64位反转
+            uint8x16_t x891011 = veorq_u8(x89, vrev32q_u8(x1011));  // x1011字节序反转
+            uint8x16_t x12131415 = veorq_u8(x1213, vrev64q_u8(x1415));  // x1415 64位反转
             
-            // 第三层：最终XOR，减少数据依赖
-            uint8x16_t x01234567 = veorq_u8(x0123, x4567);
-            uint8x16_t x8915 = veorq_u8(x891011, x12131415);
+            // 第三层：非线性混合
+            uint8x16_t x01234567 = veorq_u8(x0123, vextq_u8(x4567, x4567, 3));
+            uint8x16_t x8915 = veorq_u8(x891011, vextq_u8(x12131415, x12131415, 5));
             
-            uint8x16_t final = veorq_u8(x01234567, x8915);
+            // 第四层：最终混合 + 位旋转
+            uint8x16_t temp = veorq_u8(x01234567, x8915);
             
-            // 只取低8字节
-            vst1_u8(out, vget_low_u8(final));
+            // 增加位级混合：每个字节内部位旋转
+            uint8x16_t rotated = vorrq_u8(
+                vshlq_n_u8(temp, 3),  // 左移3位
+                vshrq_n_u8(temp, 5)   // 右移5位
+            );
+            
+            uint8x16_t final = veorq_u8(temp, vextq_u8(rotated, rotated, 7));
+            
+            // 取低8字节 + 高8字节的位移XOR
+            uint8x8_t low = vget_low_u8(final);
+            uint8x8_t high = vget_high_u8(final);
+            uint8x8_t result = veor_u8(low, vext_u8(high, high, 3));  // 高位循环移3
+            
+            vst1_u8(out, result);
             
             // 预取下一个块的数据
             if (j < 15) {
@@ -1706,7 +1719,7 @@ static void batch_xor_folding_compress(const uint8_t** inputs, uint8_t** outputs
             c7 ^= block[199] ^ block[207] ^ block[215] ^ block[223] ^
                   block[231] ^ block[239] ^ block[247] ^ block[255];
             
-            // 存储结果
+            // 第一阶段：存储基础结果
             out[0] = c0;
             out[1] = c1;
             out[2] = c2;
@@ -1715,6 +1728,29 @@ static void batch_xor_folding_compress(const uint8_t** inputs, uint8_t** outputs
             out[5] = c5;
             out[6] = c6;
             out[7] = c7;
+            
+            // 第二阶段：增强雪崩效应的非线性混合（与单块处理保持一致）
+            // 位旋转混合
+            for (int k = 0; k < 8; k++) {
+                uint8_t val = out[k];
+                // 位旋转：左旋3位
+                uint8_t rotated = ((val << 3) | (val >> 5));
+                // 与相邻字节交叉混合
+                out[k] ^= rotated ^ out[(k + 1) % 8] ^ out[(k + 3) % 8];
+            }
+            
+            // 第三阶段：字节间扩散
+            uint8_t temp[8];
+            for (int k = 0; k < 8; k++) {
+                temp[k] = out[k] ^ out[(k + 2) % 8] ^ out[(k + 5) % 8];
+                // 简单的非线性变换
+                temp[k] = ((temp[k] << 1) | (temp[k] >> 7)) ^ (temp[k] >> 2);
+            }
+            
+            // 第四阶段：最终混合
+            for (int k = 0; k < 8; k++) {
+                out[k] = temp[k] ^ temp[(k + 4) % 8];  // 对称混合
+            }
             
             // 预取下一个块的数据
             if (j < 15) {
